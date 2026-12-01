@@ -75,3 +75,10 @@ class Settings(BaseSettings):
         pw = quote(str(data["password"]), safe="")
         dbname = data.get("dbname", "esci")
         return f"postgresql://{user}:{pw}@{data['host']}:{data['port']}/{dbname}"
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    try:
+        return Settings()
+    except ValidationError as e:
+        raise ConfigError(f"invalid settings: {e}")
