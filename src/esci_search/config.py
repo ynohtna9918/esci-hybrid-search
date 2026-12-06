@@ -76,9 +76,101 @@ class Settings(BaseSettings):
         dbname = data.get("dbname", "esci")
         return f"postgresql://{user}:{pw}@{data['host']}:{data['port']}/{dbname}"
 
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     try:
         return Settings()
     except ValidationError as e:
-        raise ConfigError(f"invalid settings: {e}")
+        raise ConfigError(f"invalid settings: {e}") from e
+
+
+KNOWN_PIPELINES: Final[frozenset[str]] = frozenset(
+    {"random", "bm25", "pgfts", "dense", "hybrid_rrf", "hybrid_ce", "hybrid_bedrock"}
+)
+BASE_ALLOWED_KEYS: Final[frozenset[str]] = frozenset({"tracks", "split", "seed", "params"})
+
+Track = Literal["R", "F"]
+Split = Literal["dev", "ci_dev"]
+
+
+class ExperimentConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(pattern=r"^[a-z0-9_]+$")
+    pipeline: str
+    tracks: tuple[Track, ...] = Field(default=("R", "F"), min_length=1)
+    split: Split = "dev"
+    seed: int = Field(default=42, ge=0)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("pipeline")
+    @classmethod
+    def _known_pipeline(cls, v: str) -> str:
+        if v not in KNOWN_PIPELINES:
+            raise ValueError(f"unknown pipeline {v!r}; known: {sorted(KNOWN_PIPELINES)}")
+        return v
+
+    @field_validator("tracks")
+    @classmethod
+    def _check_tracks(cls, v: tuple[Track, ...]) -> tuple[Track, ...]:
+        if len(set(v)) != len(v):
+            raise ValueError(f"tracks should have no duplicate: {v}")
+        return v
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise ConfigError(f"config file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as e:
+        raise ConfigError(f"invalid YAML in {path}: {e}") from e
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"top level of {path} must be a mapping, got {type(data).__name__}")
+    return data
+
+def deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+
+    for key, base_val in base.items():
+        if key in override:
+            override_val = override[key]
+            if isinstance(base_val, Mapping) and isinstance(override_val, Mapping):
+                result[key] = deep_merge(base_val, override_val)
+            else:
+                result[key] = copy.deepcopy(override_val)
+        else:
+            result[key] = copy.deepcopy(base_val)
+
+    for key, override_val in override.items():
+        if key not in base:
+            result[key] = copy.deepcopy(override_val)
+
+    return result
+
+def load_experiment(path: Path, *, base_path: Path | None = None) -> ExperimentConfig:
+    if base_path is None:
+        base_file = path.parent.parent / "base.yaml"
+        base = _read_yaml(base_file) if base_file.exists() else {}
+    else:
+        base_file = base_path
+        base = _read_yaml(base_file)
+
+    bad = set(base) - BASE_ALLOWED_KEYS
+    if bad:
+        raise ConfigError(f"keys {sorted(bad)} are not allowed in {base_file}")
+    
+    merged = deep_merge(base, _read_yaml(path))
+
+    try:
+        cfg = ExperimentConfig.model_validate(merged)
+    except ValidationError as e: 
+        raise ConfigError(f"invalid experiment config {path}:\n{e}") from e
+    
+    if cfg.name != path.stem:
+        raise ConfigError(f"name {cfg.name!r} does not match file name {path.stem!r} ({path})")
+    
+    return cfg

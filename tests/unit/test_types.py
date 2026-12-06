@@ -137,7 +137,6 @@ def test_frozen() -> None:
         rl.query_id = 2  # type: ignore[misc]
 
 
-
 # T13: top(-1) must raise; items[:-1] would silently drop the last item
 def test_top_k() -> None:
     rl = four_items()
